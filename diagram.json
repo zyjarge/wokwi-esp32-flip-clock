@@ -1,0 +1,139 @@
+{
+  "version": 1,
+  "author": "ESP32 Flip Clock",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "wokwi-esp32-devkit-v1",
+      "id": "esp",
+      "top": -150,
+      "left": -150,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-ili9341",
+      "id": "lcd1",
+      "top": -520,
+      "left": -90,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btnH",
+      "top": -140,
+      "left": 40,
+      "attrs": {
+        "color": "blue",
+        "label": "H"
+      }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btnM",
+      "top": -140,
+      "left": 170,
+      "attrs": {
+        "color": "green",
+        "label": "M"
+      }
+    },
+    {
+      "type": "wokwi-text",
+      "id": "lblH",
+      "top": -170,
+      "left": 30,
+      "attrs": {
+        "text": "H: +1 hour"
+      }
+    },
+    {
+      "type": "wokwi-text",
+      "id": "lblM",
+      "top": -170,
+      "left": 160,
+      "attrs": {
+        "text": "M: +1 minute"
+      }
+    }
+  ],
+  "connections": [
+    [
+      "esp:3V3",
+      "lcd1:VCC",
+      "red",
+      []
+    ],
+    [
+      "esp:GND.1",
+      "lcd1:GND",
+      "black",
+      []
+    ],
+    [
+      "esp:3V3",
+      "lcd1:LED",
+      "red",
+      []
+    ],
+    [
+      "esp:D15",
+      "lcd1:CS",
+      "orange",
+      []
+    ],
+    [
+      "esp:D2",
+      "lcd1:D/C",
+      "green",
+      []
+    ],
+    [
+      "esp:D4",
+      "lcd1:RST",
+      "yellow",
+      []
+    ],
+    [
+      "btnH:1.l",
+      "esp:GND.2",
+      "black",
+      []
+    ],
+    [
+      "btnH:2.l",
+      "esp:D32",
+      "blue",
+      []
+    ],
+    [
+      "btnM:1.l",
+      "esp:GND.3",
+      "black",
+      []
+    ],
+    [
+      "btnM:2.l",
+      "esp:D33",
+      "green",
+      []
+    ],
+    [
+      "esp:D14",
+      "lcd1:SCK",
+      "purple",
+      []
+    ],
+    [
+      "esp:D12",
+      "lcd1:MISO",
+      "gray",
+      []
+    ],
+    [
+      "esp:D13",
+      "lcd1:MOSI",
+      "blue",
+      []
+    ]
+  ]
+}
