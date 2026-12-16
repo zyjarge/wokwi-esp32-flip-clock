@@ -1,8 +1,9 @@
 // =====================================================================
-//  ESP32 + ILI9341 电子翻页时钟 (Split-Flap Clock) — Wokwi 版
+//  ESP32 + ILI9341 电子翻页时钟 (Split-Flap Clock) — Wokwi 版 (横屏 320x240)
 //  - 自带极简 ILI9341 驱动 (硬件 SPI, 不依赖 TFT_eSPI / Adafruit_ILI9341)
 //  - 文字用 Adafruit_GFX (FreeSans 字体), 大数字用自制 4bit alpha 点阵
 //  - WiFi + NTP 自动校时 (时区 +8), 两个按键手动调时
+//  - 天气: Open-Meteo 免费 API (HTTP), 每 10 分钟刷新 (图标 + 温度 + 湿度)
 //  - 开机先显示 00:00, 然后翻页到当前时间, 之后每分钟自动翻页
 // =====================================================================
 #include <Arduino.h>
@@ -12,7 +13,10 @@
 #include <Fonts/FreeSans12pt7b.h>
 #include <Fonts/FreeSansBold12pt7b.h>
 #include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <time.h>
+#include <freertos/semphr.h>
 
 // ---------------- 硬件接线 (与 diagram.json 对应) ----------------
 #define PIN_CS   15   // esp:D15 -> lcd1:CS
@@ -24,13 +28,37 @@
 #define BTN_H    32   // esp:D32 -> 按键 H (另一端 GND)
 #define BTN_M    33   // esp:D33 -> 按键 M (另一端 GND)
 
-// ---------------- 网络 / 时间 ----------------
+// ---------------- 网络 / 时间 / 天气 ----------------
 #define WIFI_SSID "Wokwi-GUEST"
 #define WIFI_PASS ""
 #define TZ_OFFSET_SECONDS (8 * 3600)   // 东八区
 #define NTP_HOST "pool.ntp.org"
+#define WEATHER_LAT 39.9042f           // 北京
+#define WEATHER_LON 116.4074f
+#define WX_PERIOD_MS (10 * 60 * 1000UL)
+#define WX_RETRY_MS  (15 * 1000UL)
 
-#define ORIENT_TEST 0   // 1 = 画方向测试图案
+#define SCR_W 320
+#define SCR_H 240
+
+// ---------------- 数据结构 (放最前, 便于 Arduino 自动生成函数原型) ----------------
+struct Card {
+  uint16_t *oldTop, *newTop, *newBot;   // 各 HALF_H 行, 大端像素
+  int shown;      // 当前显示的数字
+  int target;     // 要翻到的数字
+  int step;       // 动画步数 (0 = 不在动画中)
+  int phase;      // 1 = 上半页落下, 2 = 下半页展开
+  uint32_t nextMs;
+};
+struct WxData {
+  bool valid;
+  float temp;
+  int code;
+  int hum;
+  int64_t updated;
+};
+static WxData wxData = {false, 0, -1, -1, 0};
+static SemaphoreHandle_t wxMutex = nullptr;
 
 static inline uint16_t be16(uint16_t v) { return (v >> 8) | (v << 8); }  // SPI 大端
 static inline uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
@@ -42,7 +70,7 @@ static inline uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
 // =====================================================================
 class FlipTFT : public Adafruit_GFX {
  public:
-  FlipTFT() : Adafruit_GFX(240, 320) {}
+  FlipTFT() : Adafruit_GFX(SCR_W, SCR_H) {}
 
   void begin() {
     pinMode(PIN_CS, OUTPUT); pinMode(PIN_DC, OUTPUT); pinMode(PIN_RST, OUTPUT);
@@ -53,7 +81,7 @@ class FlipTFT : public Adafruit_GFX {
     cmd(0x01); delay(150);   // SWRESET
     cmd(0x11); delay(150);   // SLPOUT
     cmd(0x3A); dat(0x55);    // 16 位色
-    cmd(0x36); dat(0x48);    // MADCTL: 竖屏 (240x320), 镜像 X + BGR
+    cmd(0x36); dat(0x28);    // MADCTL: 横屏 (320x240), MV + BGR
     cmd(0x13);               // NORON
     cmd(0x29);               // DISPON
     delay(50);
@@ -82,7 +110,7 @@ class FlipTFT : public Adafruit_GFX {
     if (x + w > width()) w = width() - x; if (y + h > height()) h = height() - y;
     if (w <= 0 || h <= 0) return;
     setWindow(x, y, w, h);
-    uint8_t row[2 * 240];
+    uint8_t row[2 * SCR_W];
     for (int i = 0; i < w; i++) { row[2 * i] = color >> 8; row[2 * i + 1] = color; }
     for (int r = 0; r < h; r++) writeBytes(row, 2 * w);
     endWrite();
@@ -114,6 +142,7 @@ extern const uint8_t DIGIT_ALPHA[10][DIGIT_H][DIGIT_W / 2];
 
 // ---------------- 配色 ----------------
 const uint16_t colBg      = rgb(18, 22, 30);
+const uint16_t colPanel   = rgb(26, 30, 40);
 const uint16_t colTitle   = rgb(235, 235, 240);
 const uint16_t colSub     = rgb(150, 160, 175);
 const uint16_t colDigit   = rgb(28, 28, 32);
@@ -121,16 +150,34 @@ const uint16_t colHinge   = rgb(120, 115, 105);
 const uint16_t colColonOn = rgb(235, 235, 240);
 const uint16_t colColonOff = rgb(70, 75, 85);
 const uint16_t colColonBg = rgb(30, 34, 44);
+const uint16_t colSun     = rgb(255, 200, 70);
+const uint16_t colCloud   = rgb(225, 230, 238);
+const uint16_t colRain    = rgb(110, 170, 255);
 
-// ---------------- 几何 (竖屏 240x320) ----------------
-#define CARD_W   50
-#define HALF_H   38
+// ---------------- 几何 (横屏 320x240) ----------------
+#define CARD_W   56
+#define HALF_H   42
 #define CARD_H   (HALF_H * 2)
-#define RADIUS   6
-#define CARD_Y   64
-#define HINGE_Y  (CARD_Y + HALF_H)   // 102
-const int CARD_X[4] = {8, 62, 126, 180};
-#define COLON_X  119
+#define RADIUS   7
+#define CARD_Y   36
+#define HINGE_Y  (CARD_Y + HALF_H)   // 78
+const int CARD_X[4] = {8, 64, 140, 196};
+#define COLON_X  130
+#define GLYPH_INSET_X ((CARD_W - DIGIT_W) / 2)   // 3
+#define GLYPH_INSET_Y ((CARD_H - DIGIT_H) / 2)   // 4
+// 右侧天气面板
+#define WX_PANEL_X 256
+#define WX_PANEL_Y 30
+#define WX_PANEL_W 60
+#define WX_PANEL_H 90
+#define WX_ICON_CX (WX_PANEL_X + WX_PANEL_W / 2)
+#define WX_ICON_CY (WX_PANEL_Y + 20)
+// 文字行
+#define TITLE_TOP   6
+#define DATE_TOP    126
+#define WXLINE_TOP  156
+#define HINT_TOP    182
+#define FOOT_TOP    208
 
 // ---------------- 翻页动画参数 ----------------
 #define FLIP_STEPS  6
@@ -173,14 +220,6 @@ static void initTimeFromBuild() {   // 用编译时间作为初始时间 (无网
 }
 
 // ---------------- 卡片 ----------------
-struct Card {
-  uint16_t *oldTop, *newTop, *newBot;   // 各 HALF_H 行, 大端像素
-  int shown;      // 当前显示的数字
-  int target;     // 要翻到的数字
-  int step;       // 动画步数 (0 = 不在动画中)
-  int phase;      // 1 = 上半页落下, 2 = 下半页展开
-  uint32_t nextMs;
-};
 static Card cards[4];
 
 // 每行底色渐变
@@ -226,11 +265,16 @@ static void renderHalf(uint16_t *buf, int digit, bool top, float bright) {
     uint16_t shade = top ? shadeTop[y] : shadeBot[y];
     uint16_t bg = be16(scaleCol(shade, bright));
     uint16_t fg = be16(scaleCol(colDigit, 0.55f + 0.45f * bright));
-    const uint8_t *arow = alpha + yCard * (DIGIT_W / 2);
+    int gy = yCard - GLYPH_INSET_Y;      // 点阵行 (居中裁剪)
+    const uint8_t *arow = (gy >= 0 && gy < DIGIT_H) ? alpha + gy * (DIGIT_W / 2) : nullptr;
     uint16_t *out = buf + (size_t)y * CARD_W;
     for (int x = 0; x < ins; x++) out[x] = bg;
     for (int x = ins; x < CARD_W - ins; x++) {
-      uint8_t nib = (x & 1) ? (arow[x >> 1] & 0x0F) : (arow[x >> 1] >> 4);
+      uint8_t nib = 0;
+      int gx = x - GLYPH_INSET_X;
+      if (arow && gx >= 0 && gx < DIGIT_W) {
+        nib = (gx & 1) ? (arow[gx >> 1] & 0x0F) : (arow[gx >> 1] >> 4);
+      }
       out[x] = nib ? be16(mix565(be16(bg), be16(fg), nib)) : bg;
     }
     for (int x = CARD_W - ins; x < CARD_W; x++) out[x] = bg;
@@ -314,17 +358,28 @@ static void drawCardFull(int i, int digit) {
 
 static void drawColon(bool on) {
   uint16_t c = on ? colColonOn : colColonOff;
-  tft.fillWindow(COLON_X - 4, HINGE_Y - 20, 8, 40, colColonBg);
-  tft.fillWindow(COLON_X - 2, HINGE_Y - 14, 4, 4, c);
-  tft.fillWindow(COLON_X - 2, HINGE_Y + 10, 4, 4, c);
+  tft.fillWindow(COLON_X - 4, HINGE_Y - 22, 8, 44, colColonBg);
+  tft.fillWindow(COLON_X - 2, HINGE_Y - 15, 4, 4, c);
+  tft.fillWindow(COLON_X - 2, HINGE_Y + 11, 4, 4, c);
 }
 
 // ---------------- 文字工具 ----------------
-static void drawCentered(const char *s, int y, const GFXfont *f, uint16_t color) {
+static void drawTextLeft(const char *s, int x, int yTop, const GFXfont *f, uint16_t color) {
   tft.setFont(f); tft.setTextColor(color); tft.setTextSize(1);
   int16_t x1, y1; uint16_t w, h; tft.getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
-  int x = (240 - w) / 2 - x1;
-  tft.setCursor(x, y - y1);   // y 为文字框顶端
+  tft.setCursor(x - x1, yTop - y1);
+  tft.print(s);
+}
+static void drawTextRight(const char *s, int xRight, int yTop, const GFXfont *f, uint16_t color) {
+  tft.setFont(f); tft.setTextColor(color); tft.setTextSize(1);
+  int16_t x1, y1; uint16_t w, h; tft.getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  tft.setCursor(xRight - w - x1, yTop - y1);
+  tft.print(s);
+}
+static void drawTextCenter(const char *s, int cx, int yTop, const GFXfont *f, uint16_t color) {
+  tft.setFont(f); tft.setTextColor(color); tft.setTextSize(1);
+  int16_t x1, y1; uint16_t w, h; tft.getTextBounds(s, 0, 0, &x1, &y1, &w, &h);
+  tft.setCursor(cx - (int)w / 2 - x1, yTop - y1);
   tft.print(s);
 }
 
@@ -332,8 +387,8 @@ static String lastStatus = "";
 static void setStatus(const String &s) {
   if (s == lastStatus) return;
   lastStatus = s;
-  tft.fillWindow(0, 212, 240, 20, colBg);
-  drawCentered(s.c_str(), 212, &FreeSans9pt7b, colSub);
+  tft.fillWindow(168, 2, 148, 22, colBg);
+  drawTextRight(s.c_str(), 312, TITLE_TOP + 2, &FreeSans9pt7b, colSub);
 }
 
 static String lastDate = "";
@@ -343,69 +398,292 @@ static void drawDate() {
   int y; unsigned m, d; civilFromDays(days, y, m, d);
   int wd = (int)(((days % 7) + 7) % 7);   // 1970-01-01 是周四 -> 0=周日
   static const char *names[] = {"Thu","Fri","Sat","Sun","Mon","Tue","Wed"};
-  char buf[32]; snprintf(buf, sizeof(buf), "%04d-%02d-%02u  %s", y, m, d, names[wd]);
+  char buf[32]; snprintf(buf, sizeof(buf), "%04d-%02d-%02u %s", y, m, d, names[wd]);
   String s = buf;
   if (s == lastDate) return;
   lastDate = s;
-  tft.fillWindow(0, 172, 240, 26, colBg);
-  drawCentered(s.c_str(), 172, &FreeSansBold12pt7b, colTitle);
+  tft.fillWindow(0, 122, 158, 26, colBg);
+  drawTextLeft(s.c_str(), 8, DATE_TOP, &FreeSansBold12pt7b, colTitle);
+}
+
+// ---------------- 天气: 状态与数据 ----------------
+static const char *wxCondition(int code) {
+  switch (code) {
+    case 0: return "Clear";
+    case 1: return "Mainly clear";
+    case 2: return "Partly cloudy";
+    case 3: return "Overcast";
+    case 45: case 48: return "Fog";
+    case 51: case 53: case 55: return "Drizzle";
+    case 56: case 57: return "Freezing drizzle";
+    case 61: return "Light rain";
+    case 63: return "Rain";
+    case 65: return "Heavy rain";
+    case 66: case 67: return "Freezing rain";
+    case 71: case 73: case 75: return "Snow";
+    case 77: return "Snow grains";
+    case 80: case 81: case 82: return "Rain showers";
+    case 85: case 86: return "Snow showers";
+    case 95: return "Thunderstorm";
+    case 96: case 99: return "Thunderstorm, hail";
+    default: return "Unknown";
+  }
+}
+static int wxIconType(int code) {
+  if (code == 0) return 0;                                  // 太阳
+  if (code == 1 || code == 2) return 1;                     // 晴间多云
+  if (code == 3) return 2;                                  // 阴
+  if (code == 45 || code == 48) return 3;                   // 雾
+  if ((code >= 51 && code <= 67) || (code >= 80 && code <= 82)) return 4;  // 雨
+  if ((code >= 71 && code <= 77) || code == 85 || code == 86) return 5;    // 雪
+  if (code >= 95) return 6;                                 // 雷暴
+  return 2;
+}
+
+static void wxDrawSun(int cx, int cy, int r, uint16_t col) {
+  tft.fillCircle(cx, cy, r, col);
+  for (int i = 0; i < 8; i++) {
+    float a = i * 0.78539816f;
+    int x0 = cx + (int)lroundf(cosf(a) * (r + 3)), y0 = cy + (int)lroundf(sinf(a) * (r + 3));
+    int x1 = cx + (int)lroundf(cosf(a) * (r + 6)), y1 = cy + (int)lroundf(sinf(a) * (r + 6));
+    tft.drawLine(x0, y0, x1, y1, col);
+  }
+}
+static void wxDrawCloud(int cx, int cy, uint16_t col) {
+  tft.fillCircle(cx - 13, cy + 4, 9, col);
+  tft.fillCircle(cx - 2, cy - 2, 12, col);
+  tft.fillCircle(cx + 12, cy + 5, 8, col);
+  tft.fillRect(cx - 22, cy + 4, 44, 14, col);
+}
+static void wxDrawIcon(int type) {
+  int cx = WX_ICON_CX, cy = WX_ICON_CY;
+  switch (type) {
+    case 0:
+      wxDrawSun(cx, cy - 4, 10, colSun);
+      break;
+    case 1:
+      wxDrawSun(cx - 10, cy - 8, 6, colSun);
+      wxDrawCloud(cx + 4, cy, colCloud);
+      break;
+    case 2:
+      wxDrawCloud(cx, cy, colCloud);
+      break;
+    case 3:
+      for (int k = 0; k < 4; k++) {
+        int w = (k & 1) ? 30 : 40;
+        tft.fillRect(cx - w / 2, cy - 12 + k * 8, w, 3, colCloud);
+      }
+      break;
+    case 4:
+      wxDrawCloud(cx, cy - 6, colCloud);
+      for (int k = -1; k <= 1; k++)
+        tft.fillRect(cx + k * 12 - 1, cy + 12, 2, 7, colRain);
+      break;
+    case 5:
+      wxDrawCloud(cx, cy - 6, colCloud);
+      tft.fillCircle(cx - 10, cy + 16, 2, colCloud);
+      tft.fillCircle(cx + 1, cy + 20, 2, colCloud);
+      tft.fillCircle(cx + 12, cy + 16, 2, colCloud);
+      break;
+    case 6:
+      wxDrawCloud(cx, cy - 6, colCloud);
+      tft.drawLine(cx + 2, cy + 10, cx - 4, cy + 18, colSun);
+      tft.drawLine(cx - 4, cy + 18, cx + 4, cy + 18, colSun);
+      tft.drawLine(cx + 4, cy + 18, cx - 2, cy + 26, colSun);
+      break;
+    default:
+      wxDrawCloud(cx, cy, colCloud);
+      break;
+  }
+}
+
+static void drawWeatherPanel(bool valid, float temp, int code, int hum) {
+  tft.fillWindow(WX_PANEL_X + 2, WX_PANEL_Y + 2, WX_PANEL_W - 4, WX_PANEL_H - 4, colPanel);
+  char buf[32];
+  if (!valid) {
+    drawTextCenter("?", WX_ICON_CX, WX_PANEL_Y + 8, &FreeSansBold12pt7b, colSub);
+    drawTextCenter("-- C", WX_ICON_CX, WX_PANEL_Y + 52, &FreeSansBold12pt7b, colSub);
+    return;
+  }
+  wxDrawIcon(wxIconType(code));
+  snprintf(buf, sizeof(buf), "%.0f C", temp);
+  drawTextCenter(buf, WX_ICON_CX, WX_PANEL_Y + 52, &FreeSansBold12pt7b, colTitle);
+  snprintf(buf, sizeof(buf), "%d%%", hum);
+  drawTextCenter(buf, WX_ICON_CX, WX_PANEL_Y + 72, &FreeSans9pt7b, colSub);
+}
+
+static void drawWeatherLine(bool valid, int code, int64_t updated) {
+  char buf[80];
+  if (!valid) {
+    snprintf(buf, sizeof(buf), "Weather: --");
+  } else {
+    int hm = (int)(((updated % 86400) + 86400) % 86400) / 60;
+    snprintf(buf, sizeof(buf), "%s   Updated %02d:%02d", wxCondition(code), hm / 60, hm % 60);
+  }
+  tft.fillWindow(0, WXLINE_TOP - 4, SCR_W, 20, colBg);
+  drawTextLeft(buf, 8, WXLINE_TOP, &FreeSans9pt7b, colSub);
+}
+
+static void refreshWeatherUI() {
+  WxData w;
+  xSemaphoreTake(wxMutex, portMAX_DELAY);
+  w = wxData;
+  xSemaphoreGive(wxMutex);
+  static bool have = false, lastValid = false;
+  static int64_t lastUpd = -1;
+  if (have && w.valid == lastValid && w.updated == lastUpd) return;
+  have = true; lastValid = w.valid; lastUpd = w.updated;
+  drawWeatherPanel(w.valid, w.temp, w.code, w.hum);
+  drawWeatherLine(w.valid, w.code, w.updated);
+}
+
+static bool fetchWeather(float &tempOut, int &codeOut, int &humOut) {
+  if (WiFi.status() != WL_CONNECTED) return false;
+  String url = String("http://api.open-meteo.com/v1/forecast?latitude=") +
+               String(WEATHER_LAT, 4) + "&longitude=" + String(WEATHER_LON, 4) +
+               "&current=temperature_2m,relative_humidity_2m,weather_code&timezone=Asia%2FShanghai";
+  String body;
+  bool got = false;
+
+  {  // 先试明文 HTTP
+    HTTPClient http;
+    http.setTimeout(8000);
+    http.setReuse(false);
+    if (http.begin(url)) {
+      int rc = http.GET();
+      Serial.printf("[WX] http GET -> %d\n", rc);
+      if (rc == 200) { body = http.getString(); got = true; }
+      http.end();
+    } else {
+      Serial.println("[WX] http begin failed");
+    }
+  }
+  if (!got) {  // 再试 HTTPS
+    String httpsUrl = url;
+    httpsUrl.replace("http://", "https://");
+    WiFiClientSecure secure;
+    secure.setInsecure();
+    HTTPClient http;
+    http.setTimeout(8000);
+    http.setReuse(false);
+    if (http.begin(secure, httpsUrl)) {
+      int rc = http.GET();
+      Serial.printf("[WX] https GET -> %d\n", rc);
+      if (rc == 200) { body = http.getString(); got = true; }
+      http.end();
+    } else {
+      Serial.println("[WX] https begin failed");
+    }
+  }
+  if (!got) return false;
+
+  int ci = body.indexOf("\"current\":");
+  if (ci < 0) { Serial.println("[WX] no current"); return false; }
+  String cur = body.substring(ci);
+  auto num = [&](const char *key, float &v) -> bool {
+    int k = cur.indexOf(key);
+    if (k < 0) return false;
+    k += (int)strlen(key);
+    while (k < (int)cur.length() && (cur[k] == ' ' || cur[k] == ':')) k++;
+    const char *p = cur.c_str() + k;
+    char *endp = nullptr;
+    float f = strtof(p, &endp);
+    if (endp == p) return false;
+    v = f;
+    return true;
+  };
+  float t, h, c;
+  if (!num("\"temperature_2m\":", t)) { Serial.println("[WX] no temp"); return false; }
+  h = -1;
+  num("\"relative_humidity_2m\":", h);
+  if (!num("\"weather_code\":", c)) { Serial.println("[WX] no code"); return false; }
+  tempOut = t;
+  humOut = (int)lroundf(h);
+  codeOut = (int)lroundf(c);
+  Serial.printf("[WX] temp %.1f hum %d code %d\n", tempOut, humOut, codeOut);
+  return true;
+}
+
+static void weatherTask(void *) {
+  Serial.println("[WX] task started");
+  while (true) {
+    if (WiFi.status() != WL_CONNECTED) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+    float t = 0; int c = 0, h = 0;
+    bool ok = fetchWeather(t, c, h);
+    if (ok) {
+      xSemaphoreTake(wxMutex, portMAX_DELAY);
+      wxData.valid = true;
+      wxData.temp = t;
+      wxData.code = c;
+      wxData.hum = h;
+      wxData.updated = nowLocal();
+      xSemaphoreGive(wxMutex);
+    } else {
+      Serial.println("[WX] fetch failed");
+    }
+    vTaskDelay(pdMS_TO_TICKS(ok ? WX_PERIOD_MS : WX_RETRY_MS));
+  }
 }
 
 // ---------------- 静态界面 ----------------
 static void drawStatic() {
-  tft.fillWindow(0, 0, 240, 320, colBg);
-  drawCentered("FLIP CLOCK", 8, &FreeSans12pt7b, colTitle);
+  tft.fillWindow(0, 0, SCR_W, SCR_H, colBg);
+  drawTextLeft("FLIP CLOCK", 8, TITLE_TOP, &FreeSansBold12pt7b, colTitle);
   // 卡片底色 (圆角外框)
   for (int i = 0; i < 4; i++) {
     tft.fillRoundRect(CARD_X[i] - 2, CARD_Y - 2, CARD_W + 4, CARD_H + 4, RADIUS + 2, rgb(60, 62, 70));
   }
+  // 天气面板底
+  tft.fillRoundRect(WX_PANEL_X, WX_PANEL_Y, WX_PANEL_W, WX_PANEL_H, 6, colPanel);
   drawColon(false);
-  drawCentered("H: +1 hour     M: +1 minute", 284, &FreeSans9pt7b, colSub);
-  drawCentered("ESP32 + ILI9341  ·  Wokwi", 302, &FreeSans9pt7b, colSub);
+  drawTextLeft("H: +1 hour    M: +1 minute", 8, HINT_TOP, &FreeSans9pt7b, colSub);
+  drawTextCenter("Wokwi  |  NTP  |  Open-Meteo", SCR_W / 2, FOOT_TOP, &FreeSans9pt7b, colSub);
   lastDate = ""; lastStatus = "";
-}
-
-static void drawOrientationTest() {
-  tft.fillWindow(0, 0, 240, 320, rgb(0, 0, 0));
-  tft.fillWindow(200, 0, 40, 40, rgb(255, 0, 0));     // UI 右上: 红
-  tft.fillWindow(0, 280, 40, 40, rgb(0, 255, 0));    // UI 左下: 绿
-  tft.setFont(&FreeSansBold12pt7b); tft.setTextColor(rgb(255, 255, 255)); tft.setTextSize(1);
-  tft.setCursor(20, 80); tft.print("F");
-  tft.setCursor(10, 160); tft.print("UP");
 }
 
 // ---------------- WiFi / NTP (后台任务) ----------------
 static void wifiTask(void *) {
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) delay(250);
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.printf("[WiFi] connected, ip=%s\n", WiFi.localIP().toString().c_str());
-    configTzTime("", NTP_HOST);   // 用 epoch, 自己换算时区
-    bool announced = false;
-    int tick = 0;
-    while (true) {                // 一直运行: NTP 失败会继续等, 成功后定期重新校时
-      int64_t tv = (int64_t)time(nullptr);
-      if (tv > 100000) {
-        if (!manualSet) setLocalEpoch(tv + TZ_OFFSET_SECONDS);
-        timeValid = true;
-        ntpSynced = true;
-        if (!announced) {
-          announced = true;
-          Serial.println("[NTP] time synced");
-        }
+  bool announced = false;
+  int tick = 0;
+  while (true) {
+    if (WiFi.status() != WL_CONNECTED) {          // WiFi 失败/掉线就重连
+      announced = false;
+      WiFi.disconnect();
+      WiFi.begin(WIFI_SSID, WIFI_PASS, 6);   // 指定信道 6, 跳过扫描, 连接更快
+      for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) vTaskDelay(pdMS_TO_TICKS(250));
+      if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("[WiFi] failed, retry...");
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        continue;
       }
-      // 模拟器可能比真实时间慢; 定期重新发起一次 SNTP 查询校正漂移
-      if (++tick >= 30) {
-        tick = 0;
-        configTzTime("", NTP_HOST);
-      }
-      vTaskDelay(pdMS_TO_TICKS(1000));
+      Serial.printf("[WiFi] connected, ip=%s\n", WiFi.localIP().toString().c_str());
+      configTzTime("", NTP_HOST);                 // 用 epoch, 自己换算时区
+      tick = 0;
     }
-  } else {
-    Serial.println("[WiFi] failed");
+    // 一直运行: NTP 失败会继续等, 成功后定期重新校时
+    int64_t tv = (int64_t)time(nullptr);
+    if (tv > 100000) {
+      if (!manualSet) setLocalEpoch(tv + TZ_OFFSET_SECONDS);
+      timeValid = true;
+      ntpSynced = true;
+      if (!announced) {
+        announced = true;
+        Serial.println("[NTP] time synced");
+      }
+    }
+    // 还没同步: 每 60 秒重新发起 SNTP (避免频繁重启把正在进行的同步打断)
+    // 已同步: 每 30 分钟重新校时一次, 补偿模拟器速度带来的漂移
+    if (!ntpSynced) {
+      if (++tick >= 60) { tick = 0; configTzTime("", NTP_HOST); }
+    } else {
+      if (++tick >= 1800) { tick = 0; configTzTime("", NTP_HOST); }
+    }
+    vTaskDelay(pdMS_TO_TICKS(1000));
   }
-  vTaskDelete(NULL);
 }
 
 // ---------------- 按键 ----------------
@@ -431,7 +709,7 @@ void setup() {
   Serial.begin(115200);
   delay(200);
   tft.begin();
-  Serial.println("ILI9341 ready (custom driver)");
+  Serial.println("ILI9341 ready (custom driver, landscape 320x240)");
   initShades();
   for (int i = 0; i < 4; i++) {
     cards[i].oldTop = (uint16_t *)malloc(CARD_W * HALF_H * 2);
@@ -440,27 +718,22 @@ void setup() {
     cards[i].shown = cards[i].target = 0; cards[i].step = 0; cards[i].phase = 0;
   }
   flapBuf = (uint16_t *)malloc(CARD_W * HALF_H * 2);
+  wxMutex = xSemaphoreCreateMutex();
   pinMode(BTN_H, INPUT_PULLUP); pinMode(BTN_M, INPUT_PULLUP);
   initTimeFromBuild();
-
-#if ORIENT_TEST
-  drawOrientationTest();
-  Serial.println("orient test drawn");
-  return;
-#endif
 
   drawStatic();
   for (int i = 0; i < 4; i++) drawCardFull(i, 0);   // 先显示 00:00
   drawDate();
+  refreshWeatherUI();
   setStatus("Booting...");
   Serial.println("ESP32 Flip Clock ready");
-  xTaskCreate(wifiTask, "wifi", 4096, NULL, 1, NULL);
+  BaseType_t tw = xTaskCreate(wifiTask, "wifi", 4096, NULL, 1, NULL);
+  BaseType_t tx = xTaskCreate(weatherTask, "wx", 16384, NULL, 1, NULL);
+  Serial.printf("[TASK] wifi=%d wx=%d\n", (int)tw, (int)tx);
 }
 
 void loop() {
-#if ORIENT_TEST
-  delay(1000); return;
-#endif
   static bool colonOn = false;
   static int lastKey = -1;
   int64_t t = nowLocal();
@@ -484,13 +757,14 @@ void loop() {
   for (int i = 0; i < 4; i++) stepCard(i);
   handleButtons();
 
-  // 网络状态显示
+  // 网络 / 天气状态显示
   static uint32_t lastStatusCheck = 0;
   if (millis() - lastStatusCheck > 1000) {
     lastStatusCheck = millis();
     if (WiFi.status() != WL_CONNECTED) setStatus("WiFi: connecting...");
     else if (!ntpSynced) setStatus("NTP: syncing...");
-    else setStatus(String("NTP synced  ") + (manualSet ? "(manual)" : WiFi.localIP().toString().c_str()));
+    else setStatus(manualSet ? "NTP synced (manual)" : "NTP synced");
+    refreshWeatherUI();
   }
   delay(5);
 }

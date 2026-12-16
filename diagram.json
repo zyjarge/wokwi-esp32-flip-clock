@@ -6,21 +6,22 @@
     {
       "type": "wokwi-esp32-devkit-v1",
       "id": "esp",
-      "top": -150,
-      "left": -150,
+      "top": 150,
+      "left": 20,
       "attrs": {}
     },
     {
       "type": "wokwi-ili9341",
       "id": "lcd1",
-      "top": -520,
-      "left": -90,
-      "attrs": {}
+      "top": 0,
+      "left": 420,
+      "attrs": {},
+      "rotate": 90
     },
     {
       "type": "wokwi-pushbutton",
       "id": "btnH",
-      "top": -140,
+      "top": 430,
       "left": 40,
       "attrs": {
         "color": "blue",
@@ -30,8 +31,8 @@
     {
       "type": "wokwi-pushbutton",
       "id": "btnM",
-      "top": -140,
-      "left": 170,
+      "top": 430,
+      "left": 180,
       "attrs": {
         "color": "green",
         "label": "M"
@@ -40,8 +41,8 @@
     {
       "type": "wokwi-text",
       "id": "lblH",
-      "top": -170,
-      "left": 30,
+      "top": 385,
+      "left": 55,
       "attrs": {
         "text": "H: +1 hour"
       }
@@ -49,8 +50,8 @@
     {
       "type": "wokwi-text",
       "id": "lblM",
-      "top": -170,
-      "left": 160,
+      "top": 385,
+      "left": 195,
       "attrs": {
         "text": "M: +1 minute"
       }
